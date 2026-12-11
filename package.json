@@ -1,0 +1,10 @@
+{
+  "name": "herdr-app-autoaccept",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Herdr desktop app mod: press Enter on plain Yes/No approval prompts of agents you opted in to watch.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

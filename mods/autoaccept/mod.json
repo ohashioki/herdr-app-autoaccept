@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "title": "Auto-accept",
+  "overlay": { "kind": "popup", "width": 8, "height": 8 },
+  "palette": [
+    { "title": "Auto-accept: open panel", "command": "mod.open", "args": { "name": "autoaccept" }, "words": "auto accept approve yes enter" },
+    { "title": "Auto-accept: watch / unwatch focused agent", "command": "autoaccept.toggle", "words": "auto accept watch toggle" },
+    { "title": "Auto-accept: turn off", "command": "autoaccept.off", "words": "auto accept stop disable off" }
+  ]
+}
