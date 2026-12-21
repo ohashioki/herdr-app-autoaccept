@@ -81,6 +81,57 @@ export function classify(screen) {
   return { ok: true, reason: "yes-no-menu", options: brief };
 }
 
+// ---- several dialogs in a row inside one blocked state -----------------------------------------
+//
+// A batch of tool calls ("Tool use  2 of 5") shows its dialogs one after the other while the agent
+// stays `blocked` the whole time. After pressing Enter we therefore look at the screen again, and
+// press only for a dialog that is NOT the one we already pressed on.
+
+const RULE = /^[─━]{10,}$/u; // the full-width line a dialog starts under
+const FIRST_OPTION = /^\D*1\.\s/u;
+const TAIL_LINES = 30; // used when no rule line is found
+
+/**
+ * A stable identity for the dialog at the bottom of the screen, to tell "the same dialog is still
+ * open" from "the next dialog". It is the text from the rule line above the menu down to the end
+ * (the header such as "2 of 5" and the tool arguments are in it). With no menu or no rule it is the
+ * last TAIL_LINES non-blank lines. Blank lines and trailing spaces do not count, so a redraw does
+ * not change it.
+ * @param {string | null | undefined} screen
+ */
+export function fingerprint(screen) {
+  const lines = String(screen ?? "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "");
+  let menu = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (FIRST_OPTION.test(lines[i])) {
+      menu = i;
+      break;
+    }
+  }
+  if (menu >= 0) {
+    for (let i = menu; i >= 0; i--) {
+      if (RULE.test(lines[i])) return lines.slice(i).join("\n");
+    }
+  }
+  return lines.slice(-TAIL_LINES).join("\n");
+}
+
+/**
+ * We pressed Enter in this blocked state and the agent is still blocked in it. What now?
+ * @param {{ ok: boolean, reason: string }} verdict classify() of the screen we see now
+ * @param {string} fp fingerprint() of that screen
+ * @param {string} lastFp fingerprint() of the dialog we last pressed on
+ * @returns {"press" | "wait" | "report"} press: a new approvable dialog. wait: nothing to do yet
+ *   (same dialog still open, or the screen is between dialogs). report: a screen that needs a person.
+ */
+export function afterPress(verdict, fp, lastFp) {
+  if (!verdict.ok) return verdict.reason === "no-menu" ? "wait" : "report";
+  return fp === lastFp ? "wait" : "press";
+}
+
 /** Short human wording for a skip reason, for toasts and the panel log. */
 export const REASONS = {
   "no-menu": "no numbered approval menu on screen",

@@ -18,7 +18,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, closeOverlay, focused, hc, nextCommand, notify, openOverlay, props, setShared, shared, theme } from "herdr";
-import { classify, REASONS } from "./detect.js";
+import { afterPress, classify, fingerprint, REASONS } from "./detect.js";
 import { RateLimiter } from "./limiter.js";
 import { effectiveMode, forStorage, normalize, wants } from "./state.js";
 
@@ -29,6 +29,13 @@ const ARM_MS = 4000; // "All" needs a second click inside this time...
 const CONFIRM_MIN_MS = 300; // ...but not a duplicate event of the first click
 const PRUNE_AFTER = 15; // scans an address may be missing before it leaves the watchlist
 const LOG_MAX = 6;
+// A batch of tool calls shows its dialogs one after another while the agent stays `blocked` (the
+// `since` of the state does not change). After pressing Enter we keep looking, within these limits.
+const MAX_PRESSES = 10; // Enters in ONE blocked state, the first one included
+const SETTLE_MS = 1500; // after an Enter, wait this long before looking at the screen again
+const FOLLOW_MS = 2000; // while such a state lasts, look at most this often
+// Diagnostics only: they record what happened and never press anything.
+const HANG_MS = 5000; // an attempt (its `hc read`) that began this long ago and has not finished
 
 // ---- persisted state (default: opt-in list, empty, so installing does nothing) ----------
 
@@ -58,6 +65,11 @@ export default class AutoAccept extends View {
     this.log = [];
     this.seen = new Map(); // terminal -> `since` of the blocked state already handled
     this.absent = new Map(); // watched terminal -> consecutive scans it was not an agent
+    // terminal -> what we pressed in its current blocked state:
+    // { stamp, at, polledAt, fp (of the dialog pressed), count, said (reasons already shown), capped, stopped }
+    this.pressed = new Map();
+    this.inflight = new Map(); // terminal -> { a, at }: attempts started and not finished
+    this.hung = new Set(); // "terminal@at" of attempts already reported as slow (watchdog)
     this.armedAt = 0;
     this.allOn = false; // session-only: starts off every time this panel opens
     this.limiter = new RateLimiter({ max: 10, windowMs: 60_000 });
@@ -95,17 +107,24 @@ export default class AutoAccept extends View {
     const st = this.current();
     const list = agents();
     this.prune(st, new Set(list.map((a) => a.address)));
+    this.watchdog(cx);
     if (st.mode === "off") return;
 
     for (const a of list) {
       if (a.status !== "blocked") {
         this.seen.delete(a.address); // a later blocked state is a new prompt
+        this.pressed.delete(a.address);
         continue;
       }
       if (!wants(st.mode, st.watch, a.address)) continue;
-      // One attempt per blocked state. If Enter did not resolve it, we do not press again.
+      // One first attempt per blocked state. After an Enter, the same state may show a further
+      // dialog (a batch of tool calls): maybeFollow() handles that, and never presses the same
+      // dialog twice.
       const stamp = String(a.since ?? "?");
-      if (this.seen.get(a.address) === stamp) continue;
+      if (this.seen.get(a.address) === stamp) {
+        this.maybeFollow(a, stamp, cx);
+        continue;
+      }
       this.seen.set(a.address, stamp);
       cx.spawn(async (cx) => this.consider(a, cx));
     }
@@ -132,26 +151,77 @@ export default class AutoAccept extends View {
     if (changed) save({ ...load(), watch });
   }
 
-  async consider(a, cx) {
+  // We pressed Enter in this blocked state and the agent is still blocked in the very same state.
+  // That is what the next dialog of a batch ("2 of 5") looks like. Look again, a bounded number of
+  // times, and let attempt() decide: it presses only for a dialog different from the one we pressed.
+  maybeFollow(a, stamp, cx) {
+    const chain = this.pressed.get(a.address);
+    if (!chain || chain.stamp !== stamp || chain.stopped) return;
+    if (chain.count >= MAX_PRESSES) {
+      if (!chain.capped) {
+        chain.capped = true;
+        this.note(cx, a, "note", `stopped after ${MAX_PRESSES} presses in one blocked state. Needs a look.`, "warning");
+      }
+      return;
+    }
+    const now = Date.now();
+    // Never two reads at once (hc can be slow), and never in a hurry.
+    if (this.inflight.has(a.address) || now - chain.at < SETTLE_MS || now - chain.polledAt < FOLLOW_MS) return;
+    chain.polledAt = now;
+    cx.spawn(async (cx) => this.consider(a, cx, chain));
+  }
+
+  // Wraps attempt() so that a hang or a thrown error leaves a trace instead of silence.
+  async consider(a, cx, prior = null) {
+    const started = Date.now();
+    this.inflight.set(a.address, { a, at: started });
+    try {
+      await this.attempt(a, cx, prior);
+    } catch (e) {
+      this.note(cx, a, "error", `error: ${e?.message ?? e}`, "error");
+    } finally {
+      this.inflight.delete(a.address);
+      this.hung.delete(`${a.address}@${started}`);
+    }
+  }
+
+  // `prior` is null for the first attempt in a blocked state. For a follow-up it is what we already
+  // pressed in this same state (see maybeFollow); a follow-up is quiet unless a person is needed.
+  async attempt(a, cx, prior = null) {
     let text;
     try {
       const r = await hc(["read", a.address, "--json"]);
       if (r.code !== 0) throw new Error(r.stderr);
       text = JSON.parse(r.stdout).text;
     } catch {
-      return this.skip(a, "read-failed", cx);
+      return prior ? undefined : this.skip(a, "read-failed", cx); // a follow-up just looks again later
     }
 
     const verdict = classify(text);
-    if (!verdict.ok) return this.skip(a, verdict.reason, cx);
+    const fp = fingerprint(text);
+    if (prior) {
+      const next = afterPress(verdict, fp, prior.fp);
+      if (next === "wait") return; // same dialog still open, or between dialogs
+      if (next === "report") return this.skipOnce(a, verdict.reason, cx, prior);
+    } else if (!verdict.ok) {
+      return this.skip(a, verdict.reason, cx);
+    }
 
     // Re-check right before acting: it may have been answered, unwatched or switched off.
     const now = agents().find((x) => x.address === a.address);
     const cur = this.current();
-    if (!now || now.status !== "blocked" || !wants(cur.mode, cur.watch, a.address)) return;
+    if (prior && prior.count >= MAX_PRESSES) return;
+    if (!now || now.status !== "blocked" || !wants(cur.mode, cur.watch, a.address)) {
+      if (prior) return; // a follow-up that finds the state over has nothing to report
+      const why = !now ? "agent is gone" : now.status !== "blocked" ? `status is ${now.status}` : "no longer watched";
+      return this.note(cx, a, "note", `not pressed: ${why} at re-check`);
+    }
+    // A follow-up also stops if the state moved on: scan() then starts a fresh first attempt.
+    if (prior && String(now.since ?? "?") !== prior.stamp) return;
 
     const gate = this.limiter.hit(a.address);
     if (gate !== "ok") {
+      if (prior) prior.stopped = true; // at the limit: stop following this state, leave it to a person
       if (gate === "tripped") {
         this.record(cx, a, "paused", "too many accepts in a minute");
         notify({
@@ -160,6 +230,8 @@ export default class AutoAccept extends View {
           level: "error",
           action: { name: "agent.focus", args: { terminal: a.address } },
         });
+      } else {
+        this.note(cx, a, "note", "not pressed: rate limit (10 per minute)");
       }
       return;
     }
@@ -168,10 +240,22 @@ export default class AutoAccept extends View {
       const r = await hc(["keys", a.address, "enter"]);
       if (r.code !== 0) throw new Error(r.stderr);
     } catch {
-      return this.skip(a, "send-failed", cx);
+      return this.skipOnce(a, "send-failed", cx, prior);
     }
-    this.record(cx, a, "accepted");
-    notify({ title: "Auto-accepted", body: labelOf(a), level: "success", timeout: 3000 });
+    const at = Date.now();
+    const count = (prior?.count ?? 0) + 1;
+    this.pressed.set(a.address, { stamp: String(a.since ?? "?"), at, polledAt: at, fp, count, said: prior?.said ?? new Set(), capped: false, stopped: false });
+    this.record(cx, a, "accepted", count > 1 ? `#${count} in this blocked state` : undefined);
+    notify({ title: "Auto-accepted", body: count > 1 ? `${labelOf(a)} (#${count})` : labelOf(a), level: "success", timeout: 3000 });
+  }
+
+  // A follow-up repeats every few seconds, so it shows each reason once per blocked state.
+  skipOnce(a, reason, cx, prior) {
+    if (prior) {
+      if (prior.said.has(reason)) return;
+      prior.said.add(reason);
+    }
+    this.skip(a, reason, cx);
   }
 
   skip(a, reason, cx) {
@@ -189,6 +273,25 @@ export default class AutoAccept extends View {
     this.log.unshift({ at: Date.now(), name: labelOf(a), kind, detail });
     this.log.length = Math.min(this.log.length, LOG_MAX);
     cx.notify();
+  }
+
+  // ---- diagnostics: they only record, they never press anything ------------------------------
+
+  // A log line (the panel truncates it) plus a toast with the whole text.
+  note(cx, a, kind, text, level = "info") {
+    this.record(cx, a, kind, text);
+    notify({ title: "Auto-accept note", body: `${labelOf(a)}: ${text}`, level, timeout: 10000 });
+  }
+
+  // An attempt that began a while ago and has not finished (e.g. `hc read` that never returns).
+  watchdog(cx) {
+    const now = Date.now();
+    for (const [address, { a, at }] of this.inflight) {
+      const key = `${address}@${at}`;
+      if (now - at < HANG_MS || this.hung.has(key)) continue;
+      this.hung.add(key);
+      this.note(cx, a, "hung", `no answer from hc after ${Math.round((now - at) / 1000)}s`);
+    }
   }
 
   // ---- commands (palette / keys.json deliver them through nextCommand) ------------------
