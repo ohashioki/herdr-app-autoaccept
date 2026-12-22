@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterPress, classify, fingerprint } from "../mods/autoaccept/detect.js";
+import { afterPress, classify, fingerprint, summarize } from "../mods/autoaccept/detect.js";
 
 const ok = (screen) => assert.equal(classify(screen).ok, true, JSON.stringify(classify(screen)));
 const skip = (screen, reason) => {
@@ -202,4 +202,105 @@ test("afterPress: a real choice or a missing No is reported, not pressed", () =>
   assert.equal(afterPress(classify(choice), fingerprint(choice), "y"), "report");
   const noDeny = `Continue?\n❯ 1. Yes\n  2. Yes, always`;
   assert.equal(afterPress(classify(noDeny), fingerprint(noDeny), "y"), "report");
+});
+
+// ---- summarize: what was being approved, for the log (display only, never a decision) -------------
+
+const RULE_LINE = "─".repeat(60);
+const DASH_LINE = "╌".repeat(60);
+
+const driveDialog = [
+  RULE_LINE,
+  " Tool use                                                                1 of 3",
+  " Google Drive — Search files Tool: (MCP)",
+  DASH_LINE,
+  " query:",
+  "   │ mimeType = 'application/vnd.google-apps.spreadsheet' and (title contains 'Service Platform')",
+  " pageSize: 30",
+  DASH_LINE,
+  " About the Google Drive — Search files Tool:",
+  "",
+  " Your organization requires approval for this tool",
+  "",
+  " Do you want to proceed?",
+  " ❯ 1. Yes",
+  "   2. No",
+].join("\n");
+
+const bashDialog = [
+  "some earlier output of the agent",
+  RULE_LINE,
+  " Bash command",
+  "",
+  " Fetch latest main of manageboard_ai",
+  DASH_LINE,
+  " │ cd /Users/x/mb/manageboard_ai && git fetch origin main --quiet 2>&1 | tail -3",
+  DASH_LINE,
+  "",
+  " Do you want to proceed?",
+  " ❯ 1. Yes",
+  "   2. No",
+].join("\n");
+
+test("summarize: a tool-use dialog gives its header (with the batch counter) and what it does", () => {
+  const s = summarize(driveDialog);
+  assert.equal(s.head, "Tool use 1 of 3");
+  assert.match(s.detail, /^Google Drive — Search files Tool: \(MCP\)/);
+  assert.match(s.detail, /mimeType = 'application\/vnd\.google-apps\.spreadsheet'/);
+});
+
+test("summarize: a bash dialog gives its description and the command", () => {
+  const s = summarize(bashDialog);
+  assert.equal(s.head, "Bash command");
+  assert.match(s.detail, /^Fetch latest main of manageboard_ai · cd \/Users\/x\/mb\/manageboard_ai && git fetch origin main/);
+  assert.ok(!s.detail.includes("some earlier output"), "nothing from above the rule line");
+});
+
+test("summarize: the question and the menu are not part of the summary", () => {
+  const s = summarize(bashDialog);
+  const all = `${s.head} ${s.detail}`;
+  assert.ok(!all.includes("Do you want to proceed"));
+  assert.ok(!/\b[12]\. (Yes|No)\b/.test(all));
+});
+
+test("summarize: box borders and the dashed separators are dropped, repeated spaces collapse", () => {
+  const s = summarize(driveDialog);
+  assert.ok(!/[│╌]/.test(`${s.head} ${s.detail}`));
+  assert.ok(!/ {2}/.test(`${s.head} ${s.detail}`));
+});
+
+test("summarize: long text is cut to the limits, with an ellipsis", () => {
+  const long = [RULE_LINE, " Bash command", " " + "x".repeat(500), "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"].join("\n");
+  const s = summarize(long, { head: 80, detail: 160 });
+  assert.equal(Array.from(s.detail).length, 160);
+  assert.ok(s.detail.endsWith("…"));
+  const tiny = summarize(driveDialog, { head: 5, detail: 10 });
+  assert.equal(Array.from(tiny.head).length, 5);
+});
+
+test("summarize: control characters are removed", () => {
+  const dirty = [RULE_LINE, " Bash\u0007 command\u001b[31m", " ls\t-la", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"].join("\n");
+  const s = summarize(dirty);
+  assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(`${s.head}${s.detail}`));
+  assert.match(s.detail, /ls -la/);
+});
+
+test("summarize: no menu, no rule line, or an empty dialog gives null", () => {
+  assert.equal(summarize("just text\nno menu here"), null);
+  assert.equal(summarize(null), null);
+  assert.equal(summarize([" Bash command", " ls", " Do you want to proceed?", " ❯ 1. Yes", "   2. No"].join("\n")), null);
+  assert.equal(summarize([RULE_LINE, " Do you want to proceed?", " ❯ 1. Yes", "   2. No"].join("\n")), null);
+});
+
+test("summarize: a line above the menu that is not a question stays in the summary", () => {
+  const s = summarize([RULE_LINE, " Edit file", " src/app.js", " ❯ 1. Yes", "   2. No"].join("\n"));
+  assert.equal(s.head, "Edit file");
+  assert.equal(s.detail, "src/app.js");
+});
+
+test("summarize: only the first lines of a long dialog are used", () => {
+  const many = [RULE_LINE, " Edit file", ...Array.from({ length: 40 }, (_, i) => ` line${i}`), "", " Do you want to make this edit?", " ❯ 1. Yes", "   2. No"].join("\n");
+  const s = summarize(many);
+  assert.ok(s.detail.includes("line0"));
+  assert.ok(!s.detail.includes("line20"));
 });

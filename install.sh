@@ -120,7 +120,10 @@ Next:
   1. In the Herdr app open the command palette and run  "Auto-accept: open panel".
      (The app reloads mod files on its own; no restart needed.)
   2. Click an agent in the panel to watch it. Nothing is accepted until you do.
-  3. The panel is a window: auto-accept is active only while it is open.
+  3. The mode in the panel (Off / Watchlist / All) is the on/off switch. The header's  –  (mini
+     window) and  ×  (hide) only change what you see: it keeps running. Get the panel back with
+     "Auto-accept: open panel"; "Auto-accept: stop" turns it off and closes the window.
+     (If you updated, run "Auto-accept: open panel" once so the new window size applies.)
 
 Remove:  ./uninstall.sh
 EOF

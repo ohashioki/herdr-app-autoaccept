@@ -47,7 +47,7 @@ if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
 else
   [ -f "$dest/$MARKER" ] || die "$dest was not created by this installer (no $MARKER); refusing to touch it"
 
-  echo "uninstall: if the Auto-accept panel is open, close it first (the × button)."
+  echo "uninstall: if Auto-accept is running, close its window first: command palette -> \"Auto-accept: stop\" (the × button only hides it)."
 
   while IFS= read -r line; do
     case "$line" in
