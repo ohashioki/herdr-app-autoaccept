@@ -132,6 +132,75 @@ export function afterPress(verdict, fp, lastFp) {
   return fp === lastFp ? "wait" : "press";
 }
 
+// ---- what was being approved (for the log; display only) ---------------------------------------
+//
+// A short description of the dialog at the bottom of the screen, so the log can say WHAT was
+// accepted or skipped, not only which agent. It is best effort and is never used to decide
+// anything: classify() alone decides whether Enter is pressed.
+
+const RULE_LIKE = /^[─━╌┄┈╍=-]{3,}$/u; // solid or dashed separator lines
+const QUESTION = /[?？]$/u; // "Do you want to proceed?"
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/gu;
+const SUMMARY_LINES = 8; // content lines read from the top of the dialog
+const clip = (text, max) => {
+  const chars = Array.from(text);
+  return chars.length <= max ? text : `${chars.slice(0, Math.max(0, max - 1)).join("")}…`;
+};
+
+/**
+ * The text between the rule line above the menu and the question that introduces it, cleaned up:
+ * box borders and separators dropped, runs of spaces collapsed, control characters removed.
+ * `head` is its first line ("Tool use 1 of 3", "Bash command"); `detail` joins the next few lines
+ * ("Fetch latest main · cd repo && git fetch"). Null when the screen has no menu or no rule line
+ * above it, or the dialog has no text, so the log simply shows nothing instead of guessing.
+ * @param {string | null | undefined} screen
+ * @param {{ head?: number, detail?: number }} [max] limits in characters
+ * @returns {{ head: string, detail: string } | null}
+ */
+export function summarize(screen, { head: headMax = 80, detail: detailMax = 160 } = {}) {
+  const lines = String(screen ?? "").split("\n");
+  let menu = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (FIRST_OPTION.test(lines[i])) {
+      menu = i;
+      break;
+    }
+  }
+  if (menu < 0) return null;
+  let start = -1;
+  for (let i = menu; i >= 0; i--) {
+    if (RULE.test(lines[i].trim())) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return null;
+
+  // The line right above the menu is the question ("Do you want to proceed?"): not part of it.
+  let end = menu;
+  for (let i = menu - 1; i > start; i--) {
+    const text = lines[i].trim();
+    if (text === "") continue;
+    if (QUESTION.test(text)) end = i;
+    break;
+  }
+
+  const content = [];
+  for (let i = start + 1; i < end && content.length < SUMMARY_LINES; i++) {
+    const text = lines[i]
+      .replace(/\t/g, " ")
+      .replace(CONTROL, "")
+      .replace(/^\s*[│┃]\s?/u, "")
+      .replace(/\s*[│┃]\s*$/u, "")
+      .replace(/\s{2,}/gu, " ")
+      .trim();
+    if (text === "" || RULE_LIKE.test(text)) continue;
+    content.push(text);
+  }
+  if (content.length === 0) return null;
+  return { head: clip(content[0], headMax), detail: clip(content.slice(1).join(" · "), detailMax) };
+}
+
 /** Short human wording for a skip reason, for toasts and the panel log. */
 export const REASONS = {
   "no-menu": "no numbered approval menu on screen",

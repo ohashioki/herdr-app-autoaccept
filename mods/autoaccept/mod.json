@@ -3,8 +3,11 @@
   "title": "Auto-accept",
   "overlay": { "kind": "popup", "width": 8, "height": 8 },
   "palette": [
-    { "title": "Auto-accept: open panel", "command": "mod.open", "args": { "name": "autoaccept" }, "words": "auto accept approve yes enter" },
+    { "title": "Auto-accept: open panel", "command": "mod.open", "args": { "name": "autoaccept" }, "words": "auto accept approve yes enter show panel" },
+    { "title": "Auto-accept: minimize to the mini window", "command": "autoaccept.mini", "words": "auto accept mini minimize small dock" },
+    { "title": "Auto-accept: hide the window (keeps running)", "command": "autoaccept.hide", "words": "auto accept hide background close" },
     { "title": "Auto-accept: watch / unwatch focused agent", "command": "autoaccept.toggle", "words": "auto accept watch toggle" },
-    { "title": "Auto-accept: turn off", "command": "autoaccept.off", "words": "auto accept stop disable off" }
+    { "title": "Auto-accept: turn off", "command": "autoaccept.off", "words": "auto accept stop disable off" },
+    { "title": "Auto-accept: stop (turn off and close the window)", "command": "autoaccept.stop", "words": "auto accept stop close quit" }
   ]
 }
